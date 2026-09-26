@@ -81,6 +81,9 @@ public:
 
     // Toggle between Notion progress and Pomodoro timer mode
     void TogglePomodoroMode();
+
+    // Smooth rainbow color sweep over the whole screen
+    virtual void PlayConnectedAnimation() override;
 };
 
 // SPI LCD display

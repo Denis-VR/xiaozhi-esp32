@@ -384,8 +384,8 @@ private:
 class EspS3Cat : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
-    Cst816s* cst816s_;
-    Charge* charge_;
+    Cst816s* cst816s_ = nullptr;
+    Charge* charge_ = nullptr;
     Button boot_button_;
     Display* display_ = nullptr;
     PwmBacklight* backlight_ = nullptr;
@@ -443,8 +443,8 @@ private:
                 UART1_TX = UART1_TX_2;
                 UART1_RX = UART1_RX_2;
             } else {
-                ESP_LOGE(TAG, "PCB version detection error");
-
+                ESP_LOGW(TAG, "PCB version detection failed, falling back to V1.0 defaults");
+                pcb_verison = 0;
             }
         }
         return pcb_verison;
@@ -513,12 +513,20 @@ private:
 
     void InitializeCharge()
     {
+        if (i2c_master_probe(i2c_bus_, 0x55, 100) != ESP_OK) {
+            ESP_LOGW(TAG, "Charge device not found at 0x55, skipping");
+            return;
+        }
         charge_ = new Charge(i2c_bus_, 0x55);
         xTaskCreatePinnedToCore(Charge::TaskFunction, "batterydecTask", 3 * 1024, charge_, 6, NULL, 0);
     }
 
     void InitializeCst816sTouchPad()
     {
+        if (i2c_master_probe(i2c_bus_, 0x15, 100) != ESP_OK) {
+            ESP_LOGW(TAG, "Touchpad not found at 0x15, skipping");
+            return;
+        }
         cst816s_ = new Cst816s(i2c_bus_, 0x15);
 
         xTaskCreatePinnedToCore(touch_event_task, "touch_task", 4 * 1024, cst816s_, 5, NULL, 1);

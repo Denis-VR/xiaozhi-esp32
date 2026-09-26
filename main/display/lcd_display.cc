@@ -1261,3 +1261,52 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
         }
     }
 }
+
+#define RAINBOW_DURATION_MS 4000
+#define RAINBOW_FADE_MS     500
+
+static void RainbowAnimCb(void* var, int32_t value) {
+    auto obj = static_cast<lv_obj_t*>(var);
+    // value runs 0..RAINBOW_DURATION_MS; hue goes around the wheel twice
+    uint16_t hue = (value * 720 / RAINBOW_DURATION_MS) % 360;
+    lv_obj_set_style_bg_color(obj, lv_color_hsv_to_rgb(hue, 100, 100), 0);
+    lv_obj_set_style_bg_grad_color(obj, lv_color_hsv_to_rgb((hue + 120) % 360, 100, 100), 0);
+    lv_obj_set_style_border_color(obj, lv_color_hsv_to_rgb((hue + 240) % 360, 100, 100), 0);
+
+    lv_opa_t opa = LV_OPA_COVER;
+    if (value < RAINBOW_FADE_MS) {
+        opa = value * LV_OPA_COVER / RAINBOW_FADE_MS;
+    } else if (value > RAINBOW_DURATION_MS - RAINBOW_FADE_MS) {
+        opa = (RAINBOW_DURATION_MS - value) * LV_OPA_COVER / RAINBOW_FADE_MS;
+    }
+    lv_obj_set_style_opa(obj, opa, 0);
+}
+
+static void RainbowAnimDoneCb(lv_anim_t* a) {
+    lv_obj_delete(static_cast<lv_obj_t*>(a->var));
+}
+
+void LcdDisplay::PlayConnectedAnimation() {
+    DisplayLockGuard lock(this);
+
+    lv_obj_t* overlay = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(overlay);
+    lv_obj_set_size(overlay, width_, height_);
+    lv_obj_center(overlay);
+    lv_obj_set_style_radius(overlay, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_grad_dir(overlay, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_border_width(overlay, width_ / 12, 0);
+    lv_obj_set_style_border_opa(overlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(overlay, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, overlay);
+    lv_anim_set_exec_cb(&a, RainbowAnimCb);
+    lv_anim_set_values(&a, 0, RAINBOW_DURATION_MS);
+    lv_anim_set_duration(&a, RAINBOW_DURATION_MS);
+    lv_anim_set_completed_cb(&a, RainbowAnimDoneCb);
+    lv_anim_start(&a);
+}
