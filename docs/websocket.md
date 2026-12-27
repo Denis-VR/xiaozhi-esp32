@@ -1,32 +1,40 @@
-Документ основан на исходном коде проекта и описывает, как устройство обменивается данными с сервером по WebSocket.
+# WebSocket Communication Protocol
 
-Материал реконструирован по коду, поэтому при реальной интеграции необходимо сверять детали с серверной реализацией.
+This document describes the WebSocket communication protocol between the device and the server, based on the current code. When implementing a server, please cross-check with the actual implementation.
 
 ---
 
-## 1. Общая последовательность
+## 1. Overall Flow
 
-1. **Инициализация устройства**  
-   - Питание, запуск `Application`  
-     - Настройка аудио‑кодека, дисплея, светодиодов  
-     - Подключение к сети  
-     - Создание экземпляра `WebsocketProtocol`, реализующего интерфейс `Protocol`  
-   - Переход в основной цикл (аудио, задачи планировщика и т. д.).
+1. **Device initialization**
+   - The device boots and initializes `Application`:
+     - Initializes the audio codec, display, LEDs, etc.
+     - Connects to the network.
+     - Creates a WebSocket protocol instance (`WebsocketProtocol`) that implements the `Protocol` interface.
+   - Enters the main loop and waits for events (audio input, audio output, scheduled tasks, etc.).
 
-2. **Установка WebSocket‑соединения**  
-   - При старте голосовой сессии (`OpenAudioChannel()`):  
-     - Берётся URL из конфигурации  
-     - Добавляются заголовки (`Authorization`, `Protocol-Version`, `Device-Id`, `Client-Id`)  
-     - Вызывается `Connect()` для связи с сервером.
+2. **Opening the WebSocket connection**
+   - When the device needs to start a voice session (wake-up, button press, etc.), it calls `OpenAudioChannel()`:
+     - Reads the WebSocket URL from settings.
+     - Sets the request headers (`Authorization`, `Protocol-Version`, `Device-Id`, `Client-Id`).
+     - Calls `Connect()` to establish the WebSocket connection.
 
-3. **Отправка сообщения `hello`**  
-   - После успешного соединения устройство шлёт JSON:
+3. **Device sends a "hello" message**
+   - Once connected, the device sends a JSON message. Example:
    ```json
    {
      "type": "hello",
      "version": 1,
      "features": {
-       "mcp": true
+       "mcp": true,
+       "aec": true,
+       "glyph_push": true
+     },
+     "text_font": {
+       "bundle": "noto-v1",
+       "charset": "common",
+       "size": 20,
+       "bpp": 4
      },
      "transport": "websocket",
      "audio_params": {
@@ -37,13 +45,14 @@
      }
    }
    ```
-   - `features` формируется на этапе сборки (например, `"mcp": true`).
-   - `frame_duration` соответствует `OPUS_FRAME_DURATION_MS`.
+   - `features` is optional and generated from compile-time configuration. For example, `"mcp": true` means the device supports MCP, and `"aec": true` is emitted when `CONFIG_USE_SERVER_AEC` is enabled.
+   - `"glyph_push": true` and `text_font` advertise the optional dynamic text-glyph extension. See [Dynamic Text Glyph Push Extension](glyph-push.md).
+   - `frame_duration` matches `OPUS_FRAME_DURATION_MS` (typically 60 ms).
 
-4. **Ответ сервера `hello`**  
-   - Устройство ждёт JSON с `"type": "hello"` и `"transport": "websocket"`.  
-   - Сервер может прислать `session_id`, который устройство сохраняет.  
-   - Пример:
+4. **Server replies with "hello"**
+   - The device waits for a JSON message whose `"type"` is `"hello"` and whose `"transport"` is `"websocket"`.
+   - The server may include a `session_id`; the device will store it.
+   - Example:
    ```json
    {
      "type": "hello",
@@ -57,84 +66,109 @@
      }
    }
    ```
-   - Если корректный ответ не получен за 10 секунд, соединение считается неудачным.
+   - If `transport` matches, the device marks the audio channel as opened.
+   - If no valid hello arrives within the timeout (default 10 seconds), the connection is considered failed and the network error callback is fired.
 
-5. **Дальнейший обмен**  
-   - Два типа данных:
-     1. **Бинарные аудиофреймы** (Opus)
-     2. **Текстовые JSON‑сообщения** (состояния диалога, TTS/STT, MCP и т. д.)
+5. **Subsequent exchanges**
+   - Two kinds of data are sent in either direction:
+     1. **Binary audio data** (Opus encoded)
+     2. **Text JSON messages** (chat state, TTS/STT events, MCP messages, etc.)
 
-   - Обработчики:
-     - `OnData(...)`:  
-       - `binary == true` → аудиоданные, декодируются как Opus.  
-       - `binary == false` → JSON, парсится cJSON и отправляется в бизнес‑логику.
-     - `OnDisconnected()` → вызывается при разрыве, переводит устройство в idle.
+   - In the code, the receive callback splits traffic as follows:
+     - `OnData(...)`:
+       - If `binary` is `true`, the payload is treated as an Opus frame and decoded.
+       - If `binary` is `false`, the payload is parsed as JSON and dispatched by `type`.
 
-6. **Закрытие соединения**  
-   - `CloseAudioChannel()` закрывает WebSocket и возвращает устройство в режим ожидания.  
-   - Если сервер разорвал связь, происходит тот же путь.
+   - When the server or network drops, `OnDisconnected()` fires:
+     - The device invokes `on_audio_channel_closed_()` and eventually returns to the idle state.
 
----
-
-## 2. Заголовки запроса
-
-В рукопожатии используются:
-
-- `Authorization`: `Bearer <token>`
-- `Protocol-Version`: совпадает с `version` в `hello`
-- `Device-Id`: MAC-адрес устройства
-- `Client-Id`: UUID, сохраняемый в NVS
-
-Сервер может использовать их для аутентификации и маршрутизации.
+6. **Closing the WebSocket connection**
+   - When the device wants to end the session, it calls `CloseAudioChannel()` to tear down the socket and returns to idle.
+   - The same callback chain runs if the server closes the socket first.
 
 ---
 
-## 3. Варианты бинарного протокола
+## 2. Common Request Headers
 
-Параметр `version` в конфигурации задаёт формат бинарных кадров.
+When establishing the WebSocket connection, the device sets the following headers:
 
-### 3.1 Версия 1 (по умолчанию)
+- `Authorization`: access token, usually formatted as `"Bearer <token>"`.
+- `Protocol-Version`: the protocol version number, matching the `version` field in the hello message.
+- `Device-Id`: the physical MAC address of the device.
+- `Client-Id`: a software-generated UUID (reset when NVS is erased or the full firmware is re-flashed).
 
-Передаются чистые кадры Opus, без метаданных.
+These headers are sent with the WebSocket handshake; the server can use them for authentication or bookkeeping.
 
-### 3.2 Версия 2
+---
 
-Структура `BinaryProtocol2`:
+## 3. Binary Protocol Versions
+
+The device supports several binary protocol versions, selected by the `version` field in settings:
+
+### 3.1 Version 1 (default)
+Raw Opus frames with no extra metadata. The WebSocket layer already distinguishes text and binary frames.
+
+### 3.2 Version 2
+Uses the `BinaryProtocol2` structure:
 ```c
 struct BinaryProtocol2 {
-    uint16_t version;
-    uint16_t type;        // 0: OPUS, 1: JSON
-    uint32_t reserved;
-    uint32_t timestamp;   // для серверного AEC
-    uint32_t payload_size;
-    uint8_t payload[];
+    uint16_t version;        // protocol version
+    uint16_t type;           // message type (0: OPUS, 1: JSON)
+    uint32_t reserved;       // reserved
+    uint32_t timestamp;      // timestamp in milliseconds (useful for server-side AEC)
+    uint32_t payload_size;   // payload size in bytes
+    uint8_t payload[];       // payload
 } __attribute__((packed));
 ```
 
-### 3.3 Версия 3
-
+### 3.3 Version 3
+Uses the `BinaryProtocol3` structure:
 ```c
 struct BinaryProtocol3 {
-    uint8_t type;
-    uint8_t reserved;
-    uint16_t payload_size;
-    uint8_t payload[];
+    uint8_t type;            // message type
+    uint8_t reserved;        // reserved
+    uint16_t payload_size;   // payload size
+    uint8_t payload[];       // payload
 } __attribute__((packed));
 ```
 
 ---
 
-## 4. JSON‑сообщения
+## 4. JSON Message Structure
 
-Текстовые кадры используют следующий набор `type`.
+WebSocket text frames carry JSON. The most common `"type"` values and their semantics are listed below. Fields that are not listed may be implementation-specific or optional.
 
-### 4.1 Устройство → сервер
+### 4.1 Device -> Server
 
-1. **Hello** — см. выше.
+1. **Hello**
+   - Sent once the connection is established; announces the device parameters.
+   - Example:
+     ```json
+     {
+       "type": "hello",
+       "version": 1,
+       "features": {
+         "mcp": true,
+         "aec": true
+       },
+       "transport": "websocket",
+       "audio_params": {
+         "format": "opus",
+         "sample_rate": 16000,
+         "channels": 1,
+         "frame_duration": 60
+       }
+     }
+     ```
 
-2. **Listen**  
-   - Поля: `session_id`, `type: "listen"`, `state` (`start|stop|detect`), `mode` (`auto|manual|realtime`).  
-   - Пример:
+2. **Listen**
+   - Tells the server that the device is starting or stopping microphone capture.
+   - Common fields:
+     - `"session_id"`: session identifier.
+     - `"type": "listen"`
+     - `"state"`: `"start"`, `"stop"`, or `"detect"` (wake word detected).
+     - `"mode"`: `"auto"`, `"manual"`, or `"realtime"`.
+   - Example (start listening):
      ```json
      {
        "session_id": "xxx",
@@ -144,169 +178,361 @@ struct BinaryProtocol3 {
      }
      ```
 
-3. **Abort**  
+3. **Abort**
+   - Aborts the current TTS playback or the voice channel.
+   - Example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "abort",
+       "reason": "wake_word_detected"
+     }
+     ```
+   - `reason` may be `"wake_word_detected"` or other implementation-defined values.
+
+4. **Wake Word Detected**
+   - Sent by the device when the local wake word detector fires.
+   - Opus audio containing the wake word may be streamed before this message to let the server run voice-print verification.
+   - Example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "listen",
+       "state": "detect",
+       "text": "Hi XiaoZhi"
+     }
+     ```
+
+5. **MCP**
+   - The recommended channel for IoT control. Device capability discovery and tool invocation all flow through `type: "mcp"` messages whose `payload` is JSON-RPC 2.0 (see [MCP protocol document](./mcp-protocol.md)).
+   - Device-to-server response example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "mcp",
+       "payload": {
+         "jsonrpc": "2.0",
+         "id": 1,
+         "result": {
+           "content": [
+             { "type": "text", "text": "true" }
+           ],
+           "isError": false
+         }
+       }
+     }
+     ```
+
+---
+
+### 4.2 Server -> Device
+
+1. **Hello**
+   - The handshake acknowledgement.
+   - Must include `"type": "hello"` and `"transport": "websocket"`.
+   - May include `audio_params`, meaning the audio parameters the server expects / the canonical set agreed with the device.
+   - May include a `session_id` which the device records.
+   - Once received, the device sets the "audio channel open" event.
+
+2. **STT**
+   - `{"session_id": "xxx", "type": "stt", "text": "..."}`
+   - The speech-to-text result for the user utterance. Typically shown on the display before moving to the response.
+
+3. **LLM**
+   - `{"session_id": "xxx", "type": "llm", "emotion": "happy", "text": "😀"}`
+   - Tells the device to update the emotion / facial expression on the UI.
+
+4. **TTS**
+   - `{"session_id": "xxx", "type": "tts", "state": "start"}`: the server is about to stream TTS audio. The device transitions to the speaking state.
+   - `{"session_id": "xxx", "type": "tts", "state": "stop"}`: the TTS segment is finished.
+   - `{"session_id": "xxx", "type": "tts", "state": "sentence_start", "text": "..."}`: show the current sentence on the UI (for example, subtitle display).
+
+5. **MCP**
+   - The server sends IoT-related commands or receives tool-call results. The `payload` structure follows JSON-RPC 2.0.
+   - Server-to-device `tools/call` example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "mcp",
+       "payload": {
+         "jsonrpc": "2.0",
+         "method": "tools/call",
+         "params": {
+           "name": "self.light.set_rgb",
+           "arguments": { "r": 255, "g": 0, "b": 0 }
+         },
+         "id": 1
+       }
+     }
+     ```
+
+6. **System**
+   - System-level control, often used for remote upgrades / management.
+   - Example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "system",
+       "command": "reboot"
+     }
+     ```
+   - Supported commands:
+     - `"reboot"`: reboot the device.
+
+7. **Alert**
+   - Instructs the device to show an alert and play a vibration sound. Handled in `Application::OnIncomingJson`.
+   - Example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "alert",
+       "status": "Warning",
+       "message": "Battery low",
+       "emotion": "sad"
+     }
+     ```
+   - Fields:
+     - `status`: short title displayed on screen.
+     - `message`: detailed message.
+     - `emotion`: emotion shown while alerting (e.g. `"sad"`, `"neutral"`).
+
+8. **Custom** (optional)
+   - Available when `CONFIG_RECEIVE_CUSTOM_MESSAGE` is enabled.
+   - Example:
+     ```json
+     {
+       "session_id": "xxx",
+       "type": "custom",
+       "payload": {
+         "message": "anything you want"
+       }
+     }
+     ```
+
+9. **Binary audio frames**
+   - When the server pushes Opus-encoded audio as binary frames, the device decodes and plays them.
+   - Frames received while the device is in the `listening` state are dropped to avoid conflicts with the microphone stream.
+
+---
+
+## 5. Audio Codec
+
+1. **Device uploads microphone audio**
+   - After optional AEC / NR / AGC processing, the audio is Opus-encoded and sent as binary frames.
+   - Depending on the protocol version, the frames may be raw Opus (v1) or wrapped in the metadata structures (v2/v3).
+
+2. **Device plays server audio**
+   - Incoming binary frames are also treated as Opus.
+   - The device decodes and sends them to the audio output.
+   - If the sample rate differs from the device's output, it is resampled after decoding.
+
+---
+
+## 6. Device States
+
+### 6.1 Main states
+
+The device state machine is defined in [`main/device_state.h`](../main/device_state.h) and includes:
+
+- `kDeviceStateUnknown`
+- `kDeviceStateStarting`
+- `kDeviceStateWifiConfiguring`
+- `kDeviceStateIdle`
+- `kDeviceStateConnecting`
+- `kDeviceStateListening`
+- `kDeviceStateSpeaking`
+- `kDeviceStateUpgrading`
+- `kDeviceStateActivating`
+- `kDeviceStateAudioTesting`    (factory / bring-up audio testing)
+- `kDeviceStateFatalError`      (non-recoverable error requiring user action)
+
+### 6.2 Typical transitions
+
+1. **Idle -> Connecting**
+   - Triggered by wake word or button press. The device calls `OpenAudioChannel()`, sets up the WebSocket, and sends `"type":"hello"`.
+
+2. **Connecting -> Listening**
+   - Once connected, `SendStartListening(...)` is called and microphone streaming begins.
+
+3. **Listening -> Speaking**
+   - Server sends `{"type":"tts","state":"start"}`; the device stops sending mic audio and plays incoming TTS.
+
+4. **Speaking -> Idle**
+   - Server sends `{"type":"tts","state":"stop"}`. When auto-continue is enabled the device transitions back to Listening; otherwise it returns to Idle.
+
+5. **Listening / Speaking -> Idle** (abort)
+   - `SendAbortSpeaking(...)` or `CloseAudioChannel()` interrupts the session and closes the WebSocket.
+
+### 6.3 Auto-mode state diagram
+
+```mermaid
+stateDiagram
+  direction TB
+  [*] --> kDeviceStateUnknown
+  kDeviceStateUnknown --> kDeviceStateStarting: Initialize
+  kDeviceStateStarting --> kDeviceStateWifiConfiguring: Configure WiFi
+  kDeviceStateStarting --> kDeviceStateActivating: Activate device
+  kDeviceStateActivating --> kDeviceStateUpgrading: New firmware detected
+  kDeviceStateActivating --> kDeviceStateIdle: Activation complete
+  kDeviceStateIdle --> kDeviceStateConnecting: Start connecting
+  kDeviceStateConnecting --> kDeviceStateIdle: Connection failed
+  kDeviceStateConnecting --> kDeviceStateListening: Connection succeeded
+  kDeviceStateListening --> kDeviceStateSpeaking: TTS start
+  kDeviceStateSpeaking --> kDeviceStateListening: TTS stop
+  kDeviceStateListening --> kDeviceStateIdle: Manual abort
+  kDeviceStateSpeaking --> kDeviceStateIdle: Auto stop
+  kDeviceStateStarting --> kDeviceStateAudioTesting: Factory audio test
+  kDeviceStateStarting --> kDeviceStateFatalError: Fatal error
+```
+
+### 6.4 Manual-mode state diagram
+
+```mermaid
+stateDiagram
+  direction TB
+  [*] --> kDeviceStateUnknown
+  kDeviceStateUnknown --> kDeviceStateStarting: Initialize
+  kDeviceStateStarting --> kDeviceStateWifiConfiguring: Configure WiFi
+  kDeviceStateStarting --> kDeviceStateActivating: Activate device
+  kDeviceStateActivating --> kDeviceStateUpgrading: New firmware detected
+  kDeviceStateActivating --> kDeviceStateIdle: Activation complete
+  kDeviceStateIdle --> kDeviceStateConnecting: Start connecting
+  kDeviceStateConnecting --> kDeviceStateIdle: Connection failed
+  kDeviceStateConnecting --> kDeviceStateListening: Connection succeeded
+  kDeviceStateIdle --> kDeviceStateListening: Start listening
+  kDeviceStateListening --> kDeviceStateIdle: Stop listening
+  kDeviceStateIdle --> kDeviceStateSpeaking: Start speaking
+  kDeviceStateSpeaking --> kDeviceStateIdle: Stop speaking
+```
+
+---
+
+## 7. Error Handling
+
+1. **Connection failure**
+   - If `Connect(url)` fails or the server hello is not received before the timeout, `on_network_error_()` is invoked and the device shows a "cannot connect" alert.
+
+2. **Server disconnect**
+   - If the WebSocket drops unexpectedly, `OnDisconnected()` is called:
+     - `on_audio_channel_closed_()` runs.
+     - The device returns to Idle (or retries, depending on policy).
+
+---
+
+## 8. Other Notes
+
+1. **Authentication**
+   - The device supplies `Authorization: Bearer <token>`; the server must validate it.
+   - If the token is missing or invalid the server may reject the handshake or terminate the session later.
+
+2. **Session scope**
+   - Many messages carry a `session_id`, useful when the server serves multiple concurrent interactions.
+
+3. **Audio payload**
+   - Default audio format is Opus at 16 kHz, mono. The frame duration is controlled by `OPUS_FRAME_DURATION_MS` (typically 60 ms). The server may use 24 kHz on the downlink for better music playback.
+
+4. **Binary protocol version selection**
+   - Configured through the `version` setting:
+     - v1: raw Opus
+     - v2: metadata + timestamp (useful for server-side AEC)
+     - v3: lightweight header
+   - The value is echoed back in the `Protocol-Version` header and the hello message.
+
+5. **IoT control via MCP**
+   - All IoT capability discovery and control flows through MCP (`type: "mcp"`). The legacy `type: "iot"` protocol is deprecated.
+   - MCP works over both WebSocket and MQTT, giving better standardization and extensibility.
+   - See [MCP protocol document](./mcp-protocol.md) and [MCP IoT control usage](./mcp-usage.md) for details.
+
+6. **Malformed JSON**
+   - When a required field such as `type` is missing, the device logs `ESP_LOGE(TAG, "Missing message type, data: %s", data);` and ignores the message.
+
+---
+
+## 9. Example Message Flow
+
+A simplified two-way exchange:
+
+1. **Device -> Server** (handshake)
    ```json
    {
-     "session_id": "xxx",
-     "type": "abort",
-     "reason": "wake_word_detected"
+     "type": "hello",
+     "version": 1,
+     "features": {
+       "mcp": true,
+       "aec": true
+     },
+     "transport": "websocket",
+     "audio_params": {
+       "format": "opus",
+       "sample_rate": 16000,
+       "channels": 1,
+       "frame_duration": 60
+     }
    }
    ```
 
-4. **Wake Word Detected**  
+2. **Server -> Device** (handshake ack)
+   ```json
+   {
+     "type": "hello",
+     "transport": "websocket",
+     "session_id": "xxx",
+     "audio_params": {
+       "format": "opus",
+       "sample_rate": 16000
+     }
+   }
+   ```
+
+3. **Device -> Server** (start listening)
    ```json
    {
      "session_id": "xxx",
      "type": "listen",
-     "state": "detect",
-     "text": "你好小明"
+     "state": "start",
+     "mode": "auto"
    }
    ```
+   The device begins streaming binary Opus frames.
 
-5. **MCP** — основной способ IoT‑контроля. Payload — JSON-RPC 2.0 (см. `mcp-protocol.md`).  
-   Пример ответа устройства:
+4. **Server -> Device** (ASR result)
    ```json
    {
      "session_id": "xxx",
-     "type": "mcp",
-     "payload": {
-       "jsonrpc": "2.0",
-       "id": 1,
-       "result": {
-         "content": [ { "type": "text", "text": "true" } ],
-         "isError": false
-       }
-     }
+     "type": "stt",
+     "text": "what the user said"
    }
    ```
 
-### 4.2 Сервер → устройство
-
-1. **Hello** — подтверждение рукопожатия, может включать `session_id` и `audio_params`.
-
-2. **STT** — результат распознавания: `{"type":"stt","text":"..."}`.
-
-3. **LLM** — управление эмоциями/анимацией: `{"type":"llm","emotion":"happy"}`.
-
-4. **TTS** — управление синтезом: `state` = `start|stop|sentence_start`, опционально `text`.
-
-5. **MCP** — вызовы `tools/list` / `tools/call` и т. д.  
-   Пример запроса сервера:
+5. **Server -> Device** (TTS start)
    ```json
    {
      "session_id": "xxx",
-     "type": "mcp",
-     "payload": {
-       "jsonrpc": "2.0",
-       "method": "tools/call",
-       "params": {
-         "name": "self.light.set_rgb",
-         "arguments": { "r": 255, "g": 0, "b": 0 }
-       },
-       "id": 1
-     }
+     "type": "tts",
+     "state": "start"
    }
    ```
+   The server follows up with binary Opus frames for the device to play.
 
-6. **System** — системные команды, например `{"type":"system","command":"reboot"}`.
-
-7. **Custom** — пользовательские сообщения (требует `CONFIG_RECEIVE_CUSTOM_MESSAGE`).
-
-8. **Бинарные аудиокадры** — Opus‑данные для воспроизведения.
-
----
-
-## 5. Аудиоканал
-
-1. **Передача речи** — микрофонные данные проходят AEC/NS/AGC (если включены), кодируются Opus и отправляются двоичными кадрами.
-2. **Воспроизведение** — входящие бинарные кадры декодируются и проигрываются, при необходимости выполняется ресемплинг.
+6. **Server -> Device** (TTS stop)
+   ```json
+   {
+     "session_id": "xxx",
+     "type": "tts",
+     "state": "stop"
+   }
+   ```
+   The device stops playback and, if no further instructions arrive, returns to idle.
 
 ---
 
-## 6. Типовые состояния устройства
+## 10. Summary
 
-1. **Idle → Connecting** — пользователь активирует устройство, вызывается `OpenAudioChannel()` и отправляется `hello`.
-2. **Connecting → Listening** — после соединения начинается запись и отправка аудиофреймов (`SendStartListening`).
-3. **Listening → Speaking** — сервер присылает `{"type":"tts","state":"start"}`, устройство прекращает запись и воспроизводит TTS.
-4. **Speaking → Idle** — `tts stop`, устройство завершает воспроизведение и возвращается в idle (или снова слушает, если включен авторежим).
-5. Любое состояние → Idle — по `SendAbortSpeaking()` или `CloseAudioChannel()`.
+This protocol carries JSON text and binary Opus frames over a WebSocket connection to implement audio streaming, TTS playback, speech recognition, device state management, MCP dispatch, and more. Key traits:
 
-### Диаграмма автоматического режима
+- **Handshake**: send `"type":"hello"` and wait for the server reply.
+- **Audio channel**: bidirectional Opus streaming, with three binary framing variants.
+- **JSON messages**: dispatched by `"type"` (TTS, STT, MCP, WakeWord, System, Alert, Custom, ...).
+- **Extensibility**: extra fields in JSON, additional headers for authentication.
 
-```mermaid
-stateDiagram
-  direction TB
-  [*] --> kDeviceStateUnknown
-  kDeviceStateUnknown --> kDeviceStateStarting
-  kDeviceStateStarting --> kDeviceStateWifiConfiguring
-  kDeviceStateStarting --> kDeviceStateActivating
-  kDeviceStateActivating --> kDeviceStateUpgrading
-  kDeviceStateActivating --> kDeviceStateIdle
-  kDeviceStateIdle --> kDeviceStateConnecting
-  kDeviceStateConnecting --> kDeviceStateIdle
-  kDeviceStateConnecting --> kDeviceStateListening
-  kDeviceStateListening --> kDeviceStateSpeaking
-  kDeviceStateSpeaking --> kDeviceStateListening
-  kDeviceStateListening --> kDeviceStateIdle
-  kDeviceStateSpeaking --> kDeviceStateIdle
-```
-
-### Диаграмма ручного режима
-
-```mermaid
-stateDiagram
-  direction TB
-  [*] --> kDeviceStateUnknown
-  kDeviceStateUnknown --> kDeviceStateStarting
-  kDeviceStateStarting --> kDeviceStateWifiConfiguring
-  kDeviceStateStarting --> kDeviceStateActivating
-  kDeviceStateActivating --> kDeviceStateUpgrading
-  kDeviceStateActivating --> kDeviceStateIdle
-  kDeviceStateIdle --> kDeviceStateConnecting
-  kDeviceStateConnecting --> kDeviceStateIdle
-  kDeviceStateConnecting --> kDeviceStateListening
-  kDeviceStateIdle --> kDeviceStateListening
-  kDeviceStateListening --> kDeviceStateIdle
-  kDeviceStateIdle --> kDeviceStateSpeaking
-  kDeviceStateSpeaking --> kDeviceStateIdle
-```
-
----
-
-## 7. Обработка ошибок
-
-1. **Неудачное соединение** — `Connect(url)` вернул ошибку или не пришёл `hello`; вызывается `on_network_error_()`.
-2. **Разрыв сервера** — `OnDisconnected()` → `on_audio_channel_closed_()` и возврат в idle/повторная попытка.
-
----
-
-## 8. Дополнительные замечания
-
-1. **Аутентификация** — `Authorization: Bearer <token>`; сервер обязан проверять токен.
-2. **Сессии** — `session_id` позволяет разделять несколько диалогов.
-3. **Аудио** — по умолчанию Opus 16 кГц, моно, длительность кадра 60 мс; внизстрим может идти 24 кГц.
-4. **Версия протокола** — настраивается через `version`: 1 (сырой Opus), 2 (с таймстампом), 3 (упрощён).
-5. **IoT‑контроль** — использовать MCP (`type: "mcp"`), старый `type: "iot"` устарел.
-6. **Ошибочные JSON** — при отсутствии обязательных полей устройство логирует ошибку и игнорирует сообщение.
-
----
-
-## 9. Пример сессии
-
-1. Устройство → сервер (握手): `hello` (см. выше).
-2. Сервер → устройство: ответ `hello` с `session_id`.
-3. Устройство → сервер: `{"type":"listen","state":"start"}` + бинарные аудиофреймы.
-4. Сервер → устройство: `{"type":"stt","text":"..."}`.
-5. Сервер → устройство: `{"type":"tts","state":"start"}` + аудио.
-6. Сервер → устройство: `{"type":"tts","state":"stop"}` → возвращаемся в idle.
-
----
-
-## 10. Итоги
-
-- **Рукопожатие** — обмен `hello` и установка параметров аудио.
-- **Аудио** — двусторонние Opus‑кадры, поддержка нескольких бинарных форматов.
-- **JSON** — ядро бизнес‑логики: TTS, STT, MCP, System, Custom.
-- **Расширяемость** — можно добавлять поля и заголовки по договорённости с сервером.
-
-Надёжная работа требует чёткого согласования значений полей и таймингов между устройством и сервером.
+Server and device must agree on the meaning, timing, and error handling of each message type so the session runs smoothly. The text above provides the baseline for integration, debugging, and extension.

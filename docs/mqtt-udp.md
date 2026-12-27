@@ -1,76 +1,80 @@
-# Документация по гибридному протоколу MQTT + UDP
+# MQTT + UDP Hybrid Communication Protocol
 
-Документ основан на исходном коде и описывает, как устройство и сервер обмениваются данными: управление и состояния идут по MQTT, а аудиопотоки — по UDP.
+This document describes the MQTT + UDP hybrid protocol used between the device and the server, based on the current implementation: MQTT carries control messages, UDP carries real-time audio.
 
----
-
-## 1. Обзор протокола
-
-Протокол использует комбинированный транспорт:
-- **MQTT** — управление, синхронизация состояний, передача JSON
-- **UDP** — потоковое аудио в реальном времени с шифрованием
-
-### 1.1 Ключевые особенности
-
-- **Два канала**: команды и аудио разделены для лучшей задержки
-- **Шифрование**: аудио в UDP защищено AES-CTR
-- **Последовательности**: защита от повтора и перепутанных пакетов
-- **Автопереподключение**: MQTT восстанавливается автоматически
+For authenticated UDP reachability checks, see the [PING/PONG extension](mqtt-udp-probe.md).
+The client implements this opt-in extension; server implementation and end-to-end validation are pending.
 
 ---
 
-## 2. Общий ход работы
+## 1. Overview
+
+The protocol uses two channels:
+
+- **MQTT** - control messages, state synchronization, JSON payloads.
+- **UDP** - real-time audio, encrypted.
+
+### 1.1 Key characteristics
+
+- **Dual channel design** - control is separated from data so audio has low latency.
+- **Encrypted transport** - UDP audio is encrypted with AES-CTR.
+- **Sequence numbers** - guard against replay and reordering.
+- **Automatic reconnect** - MQTT reconnects on disconnect.
+
+---
+
+## 2. End-to-end Flow
 
 ```mermaid
 sequenceDiagram
-    participant Device as ESP32 设备
-    participant MQTT as MQTT 服务器
-    participant UDP as UDP 服务器
+    participant Device as ESP32 device
+    participant MQTT as MQTT broker
+    participant UDP as UDP server
 
-    Note over Device, UDP: 1. MQTT подключение
+    Note over Device, UDP: 1. Establish MQTT connection
     Device->>MQTT: MQTT Connect
     MQTT->>Device: Connected
 
-    Note over Device, UDP: 2. Запрос аудиоканала
-    Device->>MQTT: Hello (type: "hello", transport: "udp")
-    MQTT->>Device: Hello Response (параметры UDP + ключ)
+    Note over Device, UDP: 2. Request audio channel
+    Device->>MQTT: Hello message (type: "hello", transport: "udp")
+    MQTT->>Device: Hello response (UDP endpoint + encryption keys)
 
-    Note over Device, UDP: 3. Настройка UDP
+    Note over Device, UDP: 3. Establish UDP connection
     Device->>UDP: UDP Connect
     UDP->>Device: Connected
 
-    Note over Device, UDP: 4. Передача аудио
-    loop Поток Opus
-        Device->>UDP: Зашифрованный Opus
-        UDP->>Device: Зашифрованный Opus
+    Note over Device, UDP: 4. Audio streaming
+    loop Audio stream
+        Device->>UDP: Encrypted audio (Opus)
+        UDP->>Device: Encrypted audio (Opus)
     end
 
-    Note over Device, UDP: 5. Обмен командами
+    Note over Device, UDP: 5. Control messages
     par Control
-        Device->>MQTT: Listen/TTS/MCP сообщения
-        MQTT->>Device: STT/TTS/MCP ответы
+        Device->>MQTT: Listen / TTS / MCP messages
+        MQTT->>Device: STT / TTS / MCP / Alert responses
     end
 
-    Note over Device, UDP: 6. Завершение
+    Note over Device, UDP: 6. Teardown
     Device->>MQTT: Goodbye
     Device->>UDP: Disconnect
 ```
 
 ---
 
-## 3. MQTT — канал управления
+## 3. MQTT Control Channel
 
-### 3.1 Установление соединения
+### 3.1 Connection
 
-Устройство подключается к брокеру MQTT с параметрами:
-- **Endpoint** — адрес/порт брокера
-- **Client ID** — уникальный идентификатор устройства
-- **Username/Password** — учётные данные
-- **Keep Alive** — интервал keepalive (по умолчанию 240 с)
+The device connects to the broker using:
+- **Endpoint** - broker host and port.
+- **Client ID** - device identifier.
+- **Username / Password** - credentials.
+- **Keep Alive** - heartbeat interval (default 240 s).
 
-### 3.2 Обмен сообщениями hello
+### 3.2 Hello exchange
 
-#### 3.2.1 Hello от устройства
+#### 3.2.1 Device -> Server
 
 ```json
 {
@@ -78,7 +82,15 @@ sequenceDiagram
   "version": 3,
   "transport": "udp",
   "features": {
-    "mcp": true
+    "mcp": true,
+    "aec": true,
+    "glyph_push": true
+  },
+  "text_font": {
+    "bundle": "noto-v1",
+    "charset": "common",
+    "size": 20,
+    "bpp": 4
   },
   "audio_params": {
     "format": "opus",
@@ -89,7 +101,11 @@ sequenceDiagram
 }
 ```
 
-#### 3.2.2 Hello от сервера
+`features.mcp` is always set; `features.aec` is set when `CONFIG_USE_SERVER_AEC` is enabled.
+`features.glyph_push` and `text_font` advertise the shared dynamic text-glyph extension described in
+[Dynamic Text Glyph Push Extension](glyph-push.md).
+
+#### 3.2.2 Server -> Device
 
 ```json
 {
@@ -111,15 +127,15 @@ sequenceDiagram
 }
 ```
 
-**Пояснения:**
-- `udp.server` — адрес UDP‑сервера
-- `udp.port` — порт UDP‑сервера
-- `udp.key` — ключ AES (hex)
-- `udp.nonce` — одноразовый счётчик AES (hex)
+Field reference:
+- `udp.server` - UDP server address.
+- `udp.port` - UDP server port.
+- `udp.key` - AES key, hex-encoded.
+- `udp.nonce` - AES nonce, hex-encoded.
 
-### 3.3 Типы JSON‑сообщений
+### 3.3 JSON message types
 
-#### 3.3.1 От устройства к серверу
+#### 3.3.1 Device -> Server
 
 1. **Listen**
    ```json
@@ -148,7 +164,7 @@ sequenceDiagram
      "payload": {
        "jsonrpc": "2.0",
        "id": 1,
-       "result": { ... }
+       "result": {}
      }
    }
    ```
@@ -161,71 +177,84 @@ sequenceDiagram
    }
    ```
 
-#### 3.3.2 От сервера к устройству
+#### 3.3.2 Server -> Device
 
-Те же типы, что и в WebSocket‑протоколе:
-- **STT** — результат распознавания речи
-- **TTS** — управление синтезом
-- **LLM** — эмоции / выражения
-- **MCP** — управление устройством
-- **System** — системные команды
-- **Custom** — пользовательские сообщения (опционально)
+Semantics match the WebSocket protocol. Supported types:
+- **STT** - speech recognition result.
+- **TTS** - TTS lifecycle (`start`, `stop`, `sentence_start`).
+- **LLM** - emotion update for the UI.
+- **MCP** - IoT control.
+- **System** - system control, e.g. `"command": "reboot"`.
+- **Alert** - show an alert on the UI; fields: `status`, `message`, `emotion`.
+- **Goodbye** - server-initiated shutdown of the audio session. The device responds by closing the UDP channel without sending its own goodbye.
+- **Custom** (optional, enabled via `CONFIG_RECEIVE_CUSTOM_MESSAGE`).
+
+Example alert:
+```json
+{
+  "session_id": "xxx",
+  "type": "alert",
+  "status": "Warning",
+  "message": "Battery low",
+  "emotion": "sad"
+}
+```
 
 ---
 
-## 4. UDP — аудиоканал
+## 4. UDP Audio Channel
 
-### 4.1 Настройка соединения
+### 4.1 Establishing the channel
 
-После получения ответа hello устройство:
-1. Берёт адрес и порт UDP
-2. Извлекает ключ и `nonce`
-3. Инициализирует AES-CTR
-4. Открывает UDP‑сокет
+After the device receives the MQTT hello response, it:
+1. Parses the UDP host and port.
+2. Parses the AES key and nonce.
+3. Initializes the AES-CTR context.
+4. Opens the UDP socket.
 
-### 4.2 Формат аудиоданных
+### 4.2 Audio packet format
 
-#### 4.2.1 Структура шифрованного пакета
+#### 4.2.1 Encrypted audio packet
 
 ```
-|type 1byte|flags 1byte|payload_len 2bytes|ssrc 4bytes|timestamp 4bytes|sequence 4bytes|
+|type 1B|flags 1B|payload_len 2B|ssrc 4B|timestamp 4B|sequence 4B|
 |payload payload_len bytes|
 ```
 
-Поля:
-- `type` — тип пакета, 0x01
-- `flags` — резерв
-- `payload_len` — длина полезной нагрузки (network byte order)
-- `ssrc` — идентификатор источника
-- `timestamp` — отметка времени (network byte order)
-- `sequence` — порядковый номер (network byte order)
-- `payload` — зашифрованные данные Opus
+Field reference:
+- `type`: packet type, always `0x01`.
+- `flags`: flags, currently unused.
+- `payload_len`: payload length (network byte order).
+- `ssrc`: synchronization source identifier.
+- `timestamp`: timestamp (network byte order).
+- `sequence`: sequence number (network byte order).
+- `payload`: encrypted Opus audio data.
 
-#### 4.2.2 Шифрование
+#### 4.2.2 Encryption
 
-Используется **AES-CTR**:
-- **Ключ** — 128 бит, выдаётся сервером
-- **Nonce** — 128 бит, выдаётся сервером
-- **Счётчик** — включает timestamp и sequence
+Uses **AES-CTR** with:
+- **Key**: 128-bit, provided by the server.
+- **Nonce**: 128-bit, provided by the server.
+- **Counter**: built from the timestamp and sequence number.
 
-### 4.3 Управление последовательностями
+### 4.3 Sequence number management
 
-- Отправитель: `local_sequence_` растёт монотонно
-- Получатель: `remote_sequence_` проверяет непрерывность
-- Защита от повтора: пакеты с номером меньше ожидаемого отклоняются
-- Допуск: небольшие скачки допускаются с фиксацией предупреждения
+- **Sender**: `local_sequence_` is incremented monotonically.
+- **Receiver**: `remote_sequence_` validates continuity.
+- **Anti-replay**: packets with sequence numbers below the expected value are dropped.
+- **Tolerance**: small gaps are logged as warnings but still accepted.
 
-### 4.4 Обработка ошибок
+### 4.4 Error handling
 
-1. **Ошибка расшифровки** — логируем, пакет отбрасывается
-2. **Аномалия последовательности** — предупреждение, пакет можно обработать
-3. **Неверный формат** — логируем и отбрасываем
+1. **Decryption failure** - log an error and drop the packet.
+2. **Sequence gap** - log a warning, continue processing the packet.
+3. **Malformed packet** - log an error and drop.
 
 ---
 
-## 5. Управление состояниями
+## 5. State Management
 
-### 5.1 Диаграмма состояний
+### 5.1 Connection state
 
 ```mermaid
 stateDiagram
@@ -233,20 +262,21 @@ stateDiagram
     [*] --> Disconnected
     Disconnected --> MqttConnecting: StartMqttClient()
     MqttConnecting --> MqttConnected: MQTT Connected
-    MqttConnecting --> Disconnected: Connect Failed
+    MqttConnecting --> Disconnected: Connect failed
     MqttConnected --> RequestingChannel: OpenAudioChannel()
-    RequestingChannel --> ChannelOpened: Hello OK
-    RequestingChannel --> MqttConnected: Hello Timeout
-    ChannelOpened --> UdpConnected: UDP OK
-    UdpConnected --> AudioStreaming: Start Audio
-    AudioStreaming --> UdpConnected: Stop Audio
-    UdpConnected --> ChannelOpened: UDP Disconnect
+    RequestingChannel --> ChannelOpened: Hello exchange success
+    RequestingChannel --> MqttConnected: Hello timeout / failed
+    ChannelOpened --> UdpConnected: UDP connect success
+    UdpConnected --> AudioStreaming: Start audio
+    AudioStreaming --> UdpConnected: Stop audio
+    UdpConnected --> ChannelOpened: UDP disconnect
     ChannelOpened --> MqttConnected: CloseAudioChannel()
-    MqttConnected --> Disconnected: MQTT Disconnect
+    MqttConnected --> Disconnected: MQTT disconnect
 ```
 
-### 5.2 Проверка готовности аудиоканала
+### 5.2 State check
 
+The device determines whether the audio channel is available with:
 ```cpp
 bool IsAudioChannelOpened() const {
     return udp_ != nullptr && !error_occurred_ && !IsTimeout();
@@ -255,138 +285,137 @@ bool IsAudioChannelOpened() const {
 
 ---
 
-## 6. Конфигурация
+## 6. Configuration Parameters
 
-### 6.1 Настройки MQTT
+### 6.1 MQTT settings
 
-Получаются из конфигурации:
-- `endpoint`
-- `client_id`
-- `username`
-- `password`
-- `keepalive`
-- `publish_topic`
+Read from storage:
+- `endpoint` - broker address.
+- `client_id` - client identifier.
+- `username` - user name.
+- `password` - password.
+- `keepalive` - keep-alive interval (default 240 s).
+- `publish_topic` - publish topic.
 
-### 6.2 Аудиопараметры
+### 6.2 Audio parameters
 
-- **Формат**: Opus
-- **Частота**: 16000 Гц (устройство) / 24000 Гц (сервер)
-- **Каналы**: 1
-- **Длительность кадра**: 60 мс
-
----
-
-## 7. Отказоустойчивость
-
-### 7.1 Автоподключение MQTT
-
-- Повторные попытки при отказе
-- Контроль отправки ошибок
-- Очистка состояния при разрыве
-
-### 7.2 Управление UDP
-
-- Нет автоматических ретраев
-- Переиспользует MQTT для повторного согласования
-- Есть запрос статуса канала
-
-### 7.3 Тайм-ауты
-
-Базовый класс `Protocol` обеспечивает детекцию тайм-аутов:
-- По умолчанию 120 секунд
-- Рассчитывается от последнего приёма
-- При превышении канал помечается как недоступный
+- **Format**: Opus
+- **Sample rate**: 16 kHz device / 24 kHz server
+- **Channels**: 1 (mono)
+- **Frame duration**: 60 ms
 
 ---
 
-## 8. Безопасность
+## 7. Error Handling and Reconnection
 
-### 8.1 Шифрование транспорта
+### 7.1 MQTT reconnect
 
-- **MQTT**: рекомендуется TLS/SSL (порт 8883)
-- **UDP**: AES-CTR для аудио
+- Automatic retry on connect failure.
+- Optional error reporting.
+- Clean-up runs on disconnect.
 
-### 8.2 Аутентификация
+### 7.2 UDP connection
 
-- **MQTT**: username/password
-- **UDP**: ключи и nonce передаются через MQTT
+- No automatic retry; depends on re-negotiation via MQTT.
+- Status can be queried at any time.
 
-### 8.3 Защита от повторов
+### 7.3 Timeouts
 
-- Монотонные sequence
-- Отбрасываем устаревшие пакеты
-- Проверяем timestamp
+The base `Protocol` class provides timeout detection:
+- Default timeout: 120 s.
+- Based on the time since the last incoming packet.
+- After a timeout the channel is marked unavailable.
 
 ---
 
-## 9. Производительность
+## 8. Security
 
-### 9.1 Конкурентный доступ
+### 8.1 Transport encryption
 
-UDP‑канал защищён мьютексом:
+- **MQTT**: supports TLS/SSL (port 8883).
+- **UDP**: AES-CTR on audio payloads.
+
+### 8.2 Authentication
+
+- **MQTT**: user name / password.
+- **UDP**: keys are distributed via the MQTT channel.
+
+### 8.3 Anti-replay
+
+- Monotonically increasing sequence numbers.
+- Stale packets are dropped.
+- Timestamps are validated.
+
+---
+
+## 9. Performance Notes
+
+### 9.1 Concurrency
+
+A mutex protects the UDP connection:
 ```cpp
 std::lock_guard<std::mutex> lock(channel_mutex_);
 ```
 
-### 9.2 Управление памятью
+### 9.2 Memory management
 
-- Динамическое создание/удаление сетевых объектов
-- Умные указатели для аудиопакетов
-- Своевременное освобождение контекста шифрования
+- Network objects are created and destroyed dynamically.
+- Audio packets are managed with smart pointers.
+- Encryption contexts are released promptly.
 
-### 9.3 Сетевые оптимизации
+### 9.3 Network optimizations
 
-- Повторное использование UDP‑соединения
-- Оптимальный размер пакетов
-- Контроль непрерывности sequence
-
----
-
-## 10. Сравнение с WebSocket
-
-| Характеристика | MQTT + UDP | WebSocket |
-|----------------|-----------|-----------|
-| Управление | MQTT | WebSocket |
-| Аудио | UDP (шифр.) | WebSocket (binary) |
-| Задержка | Низкая | Средняя |
-| Надёжность | Средняя | Высокая |
-| Сложность | Высокая | Низкая |
-| Шифрование | AES-CTR | TLS |
-| Работа за NAT/файрволом | Хуже | Лучше |
+- UDP connection reuse.
+- Reasonable packet sizes.
+- Sequence continuity checks.
 
 ---
 
-## 11. Рекомендации по развёртыванию
+## 10. Comparison with WebSocket
 
-### 11.1 Сеть
-
-- Пробросить UDP‑порт
-- Настроить правила брандмауэра
-- Учитывать NAT‑проход
-
-### 11.2 Сервер
-
-- Конфигурация MQTT‑брокера
-- Развёртывание UDP‑сервера
-- Система управления ключами
-
-### 11.3 Наблюдаемость
-
-- Доля успешных подключений
-- Задержка аудиопотока
-- Потери пакетов
-- Ошибки расшифровки
+| Feature | MQTT + UDP | WebSocket |
+|---------|------------|-----------|
+| Control channel | MQTT | WebSocket |
+| Audio channel | UDP (encrypted) | WebSocket (binary) |
+| Latency | Low (UDP) | Medium |
+| Reliability | Medium | High |
+| Complexity | High | Low |
+| Encryption | AES-CTR | TLS |
+| Firewall friendliness | Low | High |
 
 ---
 
-## 12. Выводы
+## 11. Deployment Notes
 
-Комбинированный протокол MQTT + UDP обеспечивает:
+### 11.1 Network
 
-- **Разделение каналов** для команд и медиапотока
-- **Шифрование** аудио AES-CTR
-- **Управление последовательностями** для защиты от повторов
-- **Автовосстановление** MQTT‑соединения
-- **Оптимизацию** задержек благодаря UDP
+- Ensure UDP ports are reachable.
+- Configure firewall rules accordingly.
+- Plan for NAT traversal if needed.
 
-Подходит для голосовых ассистентов с жёсткими требованиями по задержке, но требует дополнительной настройки сети и безопасности.
+### 11.2 Server infrastructure
+
+- MQTT broker configuration.
+- UDP server deployment.
+- Key management.
+
+### 11.3 Monitoring
+
+- Connection success rate.
+- Audio transmission latency.
+- Packet loss.
+- Decryption failures.
+
+---
+
+## 12. Summary
+
+The MQTT + UDP hybrid protocol achieves efficient audio communication through:
+
+- **Split architecture** - separate control and data channels with clear responsibilities.
+- **Encryption** - AES-CTR protects audio payloads.
+- **Sequence management** - prevents replay and reordering.
+- **Automatic recovery** - MQTT reconnects on failure.
+- **Performance** - UDP keeps audio latency low.
+
+The protocol is a good fit for low-latency voice interaction, at the cost of higher network complexity than pure WebSocket.

@@ -1,80 +1,113 @@
-# Архитектура аудиосервиса
+# Audio Service Architecture
 
-Аудиосервис — ключевой компонент, отвечающий за все операции с аудио: снятие сигналов с микрофона, обработку, кодирование/декодирование и воспроизведение через динамик. Он построен модульно и запускает основные части в отдельных задачах FreeRTOS для соблюдения требований реального времени.
+`AudioService` owns one input engine and keeps codec I/O, Opus encoding/decoding,
+and network queues independent from the chip-specific speech pipeline.
 
-## Основные компоненты
+## Input engines
 
-- **`AudioService`** — центральный координатор: инициализирует и управляет остальными модулями, задачами и очередями данных.
-- **`AudioCodec`** — HAL аппаратного аудиокодека. Обслуживает шину I2S для ввода и вывода аудио.
-- **`AudioProcessor`** — выполняет онлайн‑обработку микрофонного сигнала (AEC, шумоподавление, VAD). Типовая реализация `AfeAudioProcessor` использует Audio Front-End из ESP-ADF.
-- **`WakeWord`** — детектор ключевых слов (например, «你好，小智», «Hi, ESP»). Работает параллельно с основной обработкой до момента срабатывания.
-- **`OpusEncoderWrapper` / `OpusDecoderWrapper`** — кодируют PCM в Opus и обратно. Выбор Opus обусловлен высокой степенью сжатия и низкой задержкой.
-- **`OpusResampler`** — утилита для преобразования частоты дискретизации (например, до 16 кГц, требуемых для обработки).
+The old `AudioProcessor + WakeWord` combinations have been replaced by a single
+`AudioEngine` interface. `AudioInputTask` reads PCM once and feeds exactly one
+engine.
 
-## Модель потоков
+| Target | Engine | Wake word | Uplink processing |
+| --- | --- | --- | --- |
+| ESP32-S3 / ESP32-P4 / ESP32-S31 | `AfeAudioEngine` | WakeNet inside AFE, or MultiNet fed from AFE output | FD AEC + VAD when audio processing is enabled |
+| ESP32 / ESP32-C3 / ESP32-C5 / ESP32-C6 | `LiteAudioEngine` | Standalone WakeNet when configured | Raw mono PCM |
 
-Сервис использует три основные FreeRTOS‑задачи, чтобы конвейер работал параллельно:
+`AfeAudioEngine` owns a single FD AFE instance. WakeNet and voice uplink share
+that instance, so enabling both no longer creates two AFE pipelines. For custom
+MultiNet wake words, AFE fetch output is passed to `CustomWakeWord`; MultiNet is
+not created on the smaller targets.
 
-1. **`AudioInputTask`** — читает сырые PCM‑данные из `AudioCodec` и направляет их либо в `WakeWord`, либо в `AudioProcessor` в зависимости от состояния.
-2. **`AudioOutputTask`** — воспроизведение. Берёт PCM из `audio_playback_queue_` и отдаёт его в `AudioCodec` для вывода на динамик.
-3. **`OpusCodecTask`** — кодек‑работник: забирает PCM из `audio_encode_queue_`, кодирует в Opus и кладёт в `audio_send_queue_`; одновременно берёт Opus‑пакеты из `audio_decode_queue_`, декодирует в PCM и отправляет в `audio_playback_queue_`.
+`AudioService::GetWakeWords()` returns the phrases supported by the initialized
+engine, independently of the last detected phrase. WakeNet lists only active
+models; MultiNet lists the display text of commands with the `wake` action.
+After successful startup, the first idle state enables wake-word detection and
+shows these phrases in an assistant chat message after idle UI cleanup. The
+message is removed after five seconds on OLED and LCD displays. The timeout only
+removes the matching hint, preserving newer messages and alerts. Disabled or failed
+wake-word detection and startup errors suppress the hint; subsequent idle transitions
+do not repeat it.
 
-## Потоки данных
+The AFE configuration currently uses `FD_LOW_COST` AEC with
+`AEC_NLP_LEVEL_VERYAGGR`. WebRTC/NSNet noise suppression is intentionally
+disabled because the project does not ship an NSNet model.
 
-Есть два основных направления: подача аудио (uplink) и приём (downlink).
+When wake-word audio upload is enabled, the most recent two seconds of PCM are
+stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same
+cache implementation, and the encoder reads it one Opus frame at a time. This
+avoids the previous per-chunk internal-SRAM allocations and temporary PCM
+concatenation buffer.
 
-### 1. Подача аудио (uplink)
+## Input data flow
 
-Захватывает звук, обрабатывает, кодирует и передаёт на сервер.
+### Board input layouts
+
+Built-in boards default to one microphone: `M` without a playback reference, or
+`MR` when the codec supplies a playback reference. `R` must contain playback
+reference samples, not a second microphone. The channel declaration must match
+the interleaved PCM returned by the codec.
+
+Multiple-microphone input remains available for developer experiments; the AFE
+still derives its format from the codec's microphone and reference counts.
+For Box Lite, the final `BoxAudioCodecLite` constructor parameter is
+`microphone_channels`, defaulting to `1`. Pass `2` explicitly to test `MMR`
+with reference enabled, or `MM` without it. `EnableInput()` and `Read()` use this
+count for capture and interleaving. On ESP32-S31-Korvo-1, developers can change
+the board's `AUDIO_INPUT_CHANNELS` from `1` to `2` to test `MM`; its codec has no
+playback reference. Neither experimental layout is enabled in default builds.
+
+Single-microphone defaults do not imply that ESP-SR FD lacks dual-microphone
+support, or guarantee hardware operation. Validate capture, playback, wake/VAD,
+interruption, reconnect, and applicable AEC modes on the affected board before
+releasing a change. Box Lite's software playback reference also needs timing
+and concurrency validation.
 
 ```mermaid
-graph TD
-    subgraph Device
-        Mic[("Microphone")] -->|I2S| Codec(AudioCodec)
-        subgraph AudioInputTask
-            Codec -->|Raw PCM| Read(ReadAudioData)
-            Read -->|16kHz PCM| Processor(AudioProcessor)
-        end
-        subgraph OpusCodecTask
-            Processor -->|Clean PCM| EncodeQueue(audio_encode_queue_)
-            EncodeQueue --> Encoder(OpusEncoder)
-            Encoder -->|Opus Packet| SendQueue(audio_send_queue_)
-        end
-        SendQueue --> |"PopPacketFromSendQueue()"| App(Application Layer)
-    end
-    App -->|Network| Server((Cloud Server))
+flowchart LR
+    Mic[Microphone] --> Codec[AudioCodec]
+    Codec --> Input[AudioInputTask]
+    Input --> Engine[One AudioEngine]
+    Engine --> Wake[Wake-word event]
+    Engine --> PCM[16 kHz mono PCM]
+    PCM --> EncodeQueue[audio_encode_queue_]
+    EncodeQueue --> Opus[OpusCodecTask]
+    Opus --> SendQueue[audio_send_queue_]
+    SendQueue --> App[Application / network]
 ```
 
-- `AudioInputTask` непрерывно читает PCM из `AudioCodec`.
-- Сигнал обрабатывается (`AEC`, `VAD`) в `AudioProcessor`.
-- Очищенный PCM отправляется в `audio_encode_queue_`.
-- `OpusCodecTask` кодирует данные в Opus и складывает пакеты в `audio_send_queue_`.
-- Приложение забирает пакеты и отправляет по сети.
+Wake-word detection and voice processing are independent runtime states on the
+same engine. On AFE targets, AEC stays active while wake-word detection is active
+so playback reference remains available for wake-up during device playback. It
+also stays active during voice processing when device AEC is requested.
 
-### 2. Приём аудио (downlink)
-
-Получает закодированные данные, декодирует и воспроизводит их.
+## Output data flow
 
 ```mermaid
-graph TD
-    Server((Cloud Server)) -->|Network| App(Application Layer)
-    subgraph Device
-        App -->|"PushPacketToDecodeQueue()"| DecodeQueue(audio_decode_queue_)
-        subgraph OpusCodecTask
-            DecodeQueue -->|Opus Packet| Decoder(OpusDecoder)
-            Decoder -->|PCM| PlaybackQueue(audio_playback_queue_)
-        end
-        subgraph AudioOutputTask
-            PlaybackQueue -->|PCM| Codec(AudioCodec)
-        end
-        Codec -->|I2S| Speaker[("Speaker")]
-    end
+flowchart LR
+    App[Application / network] --> DecodeQueue[audio_decode_queue_]
+    DecodeQueue --> Opus[OpusCodecTask]
+    Opus --> PlaybackQueue[audio_playback_queue_]
+    PlaybackQueue --> Output[AudioOutputTask]
+    Output --> Codec[AudioCodec]
+    Codec --> Speaker[Speaker]
 ```
 
-- Приложение принимает Opus‑пакеты и помещает их в `audio_decode_queue_`.
-- `OpusCodecTask` декодирует пакеты в PCM и отправляет их в `audio_playback_queue_`.
-- `AudioOutputTask` берёт PCM и передаёт его в `AudioCodec` для вывода.
+## Tasks and power management
 
-## Энергосбережение
+- `AudioInputTask` reads codec input and feeds the selected engine.
+- `AudioOutputTask` drains decoded PCM to the codec output.
+- `OpusCodecTask` encodes uplink PCM and decodes downlink packets.
+- `AfeAudioEngine` has its own AFE fetch task on S3/P4/S31.
 
-Чтобы экономить энергию, входные (ADC) и выходные (DAC) каналы аудиокодека автоматически отключаются после периода бездействия (`AUDIO_POWER_TIMEOUT_MS`). Таймер `audio_power_timer_` отслеживает активность и управляет состоянием питания. Как только требуется запись или воспроизведение, каналы снова включаются.
+The audio power timer still enables and disables codec ADC/DAC channels based on
+activity; the engine refactor does not change that policy.
+
+## Queue and allocation policy
+
+The service queues use compile-time fixed-capacity storage. Their existing drop,
+wait, and playback-drain policies remain unchanged, but queue growth no longer
+allocates deque nodes. `AudioTask` values are stored directly, and Opus encoding
+writes into the packet payload instead of allocating a second temporary output
+buffer. Packet and PCM buffer pools should only be added after target-side heap
+and latency measurements justify their additional ownership complexity.
